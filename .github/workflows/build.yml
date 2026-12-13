@@ -1,0 +1,96 @@
+# Sprout StudioPort — Mac VST3 build (GitHub Actions, no Mac needed)
+#
+# Builds BOTH variants Universal (arm64 + x86_64), macOS 11.0 target:
+#   Sprout.vst3       instrument
+#   Sprout MIDI.vst3  Fx effect (identical MIDI out)
+# Verifies architectures, Info.plist, and that NONE of the 9 symbols
+# that blocked Sauceware Spawn in StudioPort 1.0.1 are referenced,
+# ad-hoc signs, and uploads Sprout-StudioPort-VST3.zip with both .vst3
+# bundles at the top level (StudioPort opens ZIPs directly).
+#
+# Same runner/Xcode as the Sprout AUv3 workflow: macos-26, Xcode 26.6.
+
+name: Build Sprout StudioPort VST3 (Mac)
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build-mac:
+    runs-on: macos-26
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Assert Xcode version
+        run: |
+          xcodebuild -version
+          cmake --version
+
+      - name: Configure (macOS Universal, 11.0)
+        run: >
+          cmake -B build-mac -G Xcode
+          -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"
+          -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
+          -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO
+          -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_REQUIRED=NO
+          -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGN_IDENTITY=""
+
+      - name: Build both VST3s
+        run: >
+          cmake --build build-mac --config Release
+          --target Sprout_VST3 SproutMidi_VST3
+          -- CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
+
+      - name: Locate, verify and sign the VST3s
+        run: |
+          set -euo pipefail
+          echo "--- all .vst3 bundles found ---"
+          find build-mac -name "*.vst3" -type d -not -path "*/_deps/*"
+          mkdir -p dist
+          # The 9 symbols StudioPort 1.0.1 could not resolve for Spawn.
+          BANNED="AUGenericView|_Count1Resources|_Get1IndResource|_HLock|_HUnlock|_MusicDeviceMIDIEvent|_MusicDeviceSysEx|_ReleaseResource|_UseResFile"
+          for NAME in "Sprout" "Sprout MIDI"; do
+            VST3=$(find build-mac -name "$NAME.vst3" -type d -not -path "*/_deps/*" | head -n 1)
+            if [ -z "$VST3" ]; then
+              echo "ERROR: $NAME.vst3 not found"
+              find build-mac -maxdepth 6 -type d -print
+              exit 1
+            fi
+            echo "=== $VST3 ==="
+            /usr/libexec/PlistBuddy -c "Print CFBundleIdentifier" "$VST3/Contents/Info.plist"
+            BIN="$VST3/Contents/MacOS/$NAME"
+            if [ ! -f "$BIN" ]; then BIN=$(find "$VST3/Contents/MacOS" -type f | head -n 1); fi
+            echo "binary: $BIN"
+            lipo -info "$BIN"
+            lipo -info "$BIN" | grep -q arm64 || { echo "ERROR: no arm64 slice"; exit 1; }
+            echo "--- linked libraries ---"
+            otool -L "$BIN"
+            echo "--- banned-symbol check (must be empty) ---"
+            if nm -u "$BIN" | grep -E "$BANNED"; then
+              echo "ERROR: $NAME references symbols StudioPort cannot resolve"
+              exit 1
+            fi
+            echo "clean: none of the 9 Spawn symbols"
+            codesign --force --deep --sign - "$VST3"
+            codesign --verify --deep --strict "$VST3" && echo "ad-hoc signature OK"
+            cp -R "$VST3" dist/
+          done
+          ls -la dist
+
+      - name: Zip for StudioPort
+        run: |
+          cd dist && zip -r -y Sprout-StudioPort-VST3.zip "Sprout.vst3" "Sprout MIDI.vst3"
+          unzip -l Sprout-StudioPort-VST3.zip | head -30
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Sprout-StudioPort-VST3
+          path: dist/Sprout-StudioPort-VST3.zip
+          retention-days: 30
